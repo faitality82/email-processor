@@ -54,6 +54,7 @@ class Attachment:
 @dataclass
 class ParsedEmail:
     uid: bytes
+    message_id: str
     sender_address: str
     sender_display: str
     subject: str
@@ -180,6 +181,9 @@ def fetch_unread_emails(config: dict, log_fn=print) -> list[ParsedEmail]:
         except Exception:
             email_date = date.today()
 
+        # --- Message-ID (globally unique, survives UID changes) ---
+        message_id = msg.get("Message-ID", "").strip()
+
         # --- Subject ---
         subject = _decode_header_value(msg.get("Subject", "(no subject)"))
 
@@ -203,6 +207,7 @@ def fetch_unread_emails(config: dict, log_fn=print) -> list[ParsedEmail]:
         parsed.append(
             ParsedEmail(
                 uid=uid,
+                message_id=message_id,
                 sender_address=address.lower().strip(),
                 sender_display=display,
                 subject=subject,
@@ -248,6 +253,37 @@ def save_attachment(folder: Path, filename: str, data: bytes) -> Path:
 
     dest.write_bytes(data)
     return dest
+
+
+# ---------------------------------------------------------------------------
+# Duplicate Detection — processed email history
+# ---------------------------------------------------------------------------
+def _history_path(config: dict) -> Path:
+    """Returns path to the history file (same dir as config or downloads)."""
+    dl = config.get("downloads_dir", "")
+    if dl:
+        return Path(dl) / ".email_processor_history.json"
+    return Path(".email_processor_history.json")
+
+
+def load_history(config: dict) -> set[str]:
+    """Load the set of previously processed Message-IDs."""
+    path = _history_path(config)
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except (json.JSONDecodeError, OSError):
+            return set()
+    return set()
+
+
+def save_history(config: dict, history: set[str]) -> None:
+    """Persist the set of processed Message-IDs."""
+    path = _history_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(sorted(history), f)
 
 
 # ---------------------------------------------------------------------------
@@ -305,11 +341,19 @@ def process_inbox(config: dict, log_fn=print) -> dict:
         log_fn("No new emails to process.")
         return {"processed": 0, "skipped": 0, "errors": 0}
 
+    # --- Load duplicate history ---
+    history = load_history(config)
+
     processed = 0
     skipped = 0
+    already_seen = 0
     errors = 0
 
     for msg in emails:
+        # Skip emails we've already processed
+        if msg.message_id and msg.message_id in history:
+            already_seen += 1
+            continue
         log_entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "sender_email": msg.sender_address,
@@ -369,9 +413,19 @@ def process_inbox(config: dict, log_fn=print) -> dict:
 
         write_log(log_file, log_entry)
 
+        # Record this email as processed (even skips/errors, so we don't retry)
+        if msg.message_id:
+            history.add(msg.message_id)
+
+    # --- Save updated history ---
+    save_history(config, history)
+
     # --- Summary ---
-    summary = {"processed": processed, "skipped": skipped, "errors": errors}
-    log_fn(f"── Summary: {processed} saved, {skipped} skipped, {errors} errors")
+    summary = {"processed": processed, "skipped": skipped, "already_seen": already_seen, "errors": errors}
+    parts = [f"{processed} saved", f"{skipped} skipped", f"{errors} errors"]
+    if already_seen:
+        parts.append(f"{already_seen} already downloaded")
+    log_fn(f"── Summary: {', '.join(parts)}")
     return summary
 
 

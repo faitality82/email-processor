@@ -11,3 +11,4 @@ token.json
 credentials.json
 *.jsonl
 *.zip
+.email_processor_history.json
